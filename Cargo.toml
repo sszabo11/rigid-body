@@ -1,0 +1,15 @@
+[package]
+name = "rb-sim"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.37.0"
+egui = "0.37.0"
+egui_plot = "0.38.0"
+evdev = "0.13.2"
+glam = "0.34.3"
+liveplot = "2.5.5"
+nalgebra = "0.35.0"
+rerun = "0.43.2"
+simple-plot = "0.1.2"
