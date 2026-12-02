@@ -26,7 +26,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            pos: Vec2::new(0., 1000.),
+            pos: Vec2::new(0., 3.),
             v: Vec2::new(0., 0.),
             theta: 0.,
             thrust: 0.,
@@ -52,7 +52,6 @@ fn main() {
 
     //let mut x_arr = vec![];
     //let mut v_arr = vec![];
-    let dt = 0.01;
 
     let rec = rerun::RecordingStreamBuilder::new("tvc_sim")
         .spawn()
@@ -78,8 +77,8 @@ fn main() {
             bank: 0.,
         },
     };
-    let half_w = 0.6;
-    let half_h = 0.3;
+    const BODY_HALF_W: f32 = 0.03;
+    const BODY_HALF_H: f32 = 0.15;
     std::thread::spawn(move || {
         let delay = Duration::from_millis(10);
 
@@ -95,9 +94,11 @@ fn main() {
 
         const MAX_GIMBAL: f32 = 0.21;
         let mut target = 0.0f32;
+        let mut trail = Vec::new();
 
-        for step in 0..1000 {
-            println!("step {step}"); // ← add this
+        let mut step = 0;
+        loop {
+            rec.set_duration_secs("sim_time", step as f32 * DT);
             if let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     Command::Thrust(t) => {
@@ -113,35 +114,99 @@ fn main() {
 
             s.gimbal = -output * MAX_GIMBAL;
 
-            data_tx.send(s).unwrap();
-            s = euler(s, dt);
+            let _ = data_tx.send(s);
+            s = euler(s, DT);
 
-            let corners_local = [
-                glam::vec2(-half_w, -half_h),
-                glam::vec2(half_w, -half_h),
-                glam::vec2(half_w, half_h),
-                glam::vec2(-half_w, half_h),
-                glam::vec2(-half_w, -half_h), // close the loop
-            ];
-            let pos = glam::vec2(s.pos.x, s.pos.y);
-            let rot = glam::Mat2::from_angle(s.theta);
-            let corners_world: Vec<[f32; 2]> = corners_local
-                .iter()
-                .map(|&c| {
-                    let p = pos + rot * c;
-                    [p.x, p.y]
-                })
-                .collect();
-            rec.set_time_sequence("step", step);
+            // body outline
+            let body: Vec<[f32; 2]> = [
+                glam::vec2(-BODY_HALF_W, -BODY_HALF_H),
+                glam::vec2(BODY_HALF_W, -BODY_HALF_H),
+                glam::vec2(BODY_HALF_W, BODY_HALF_H),
+                glam::vec2(-BODY_HALF_W, BODY_HALF_H),
+                glam::vec2(-BODY_HALF_W, -BODY_HALF_H),
+            ]
+            .iter()
+            .map(|&c| to_world(&s, c))
+            .collect();
+
+            // gimbal nozzle: short bar at the pivot, rotated by the gimbal angle
+            let pivot = glam::vec2(0., -LEVER_ARM);
+            let nozzle_dir = glam::vec2(s.gimbal.sin(), s.gimbal.cos()); // thrust direction, body frame
+            let nozzle_tip = pivot - nozzle_dir * 0.06; // nozzle points opposite the thrust
+            let nozzle = vec![to_world(&s, pivot), to_world(&s, nozzle_tip)];
+
+            // exhaust plume, length grows with thrust
+            let plume_tip = pivot - nozzle_dir * (0.06 + s.thrust * 0.01);
+            let plume = vec![to_world(&s, nozzle_tip), to_world(&s, plume_tip)];
+
             rec.log(
-                "body",
-                &rerun::LineStrips2D::new([corners_world]).with_colors([[255, 180, 50]]),
+                "craft/body",
+                &rerun::LineStrips2D::new([body]).with_colors([[255, 180, 50]]),
+            )
+            .unwrap();
+            rec.log(
+                "craft/nozzle",
+                &rerun::LineStrips2D::new([nozzle])
+                    .with_colors([[80, 160, 255]])
+                    .with_radii([0.01]),
+            )
+            .unwrap();
+            rec.log(
+                "craft/plume",
+                &rerun::LineStrips2D::new([plume])
+                    .with_colors([[255, 90, 40]])
+                    .with_radii([0.008]),
+            )
+            .unwrap();
+            rec.log(
+                "craft/cg",
+                &rerun::Points2D::new([[s.pos.x, s.pos.y]])
+                    .with_radii([0.02])
+                    .with_colors([[255, 0, 0]]),
             )
             .unwrap();
             rec.log("state/angle", &rerun::Scalars::new([s.theta as f64]))
                 .unwrap();
             rec.log("state/omega", &rerun::Scalars::new([s.omega as f64]))
                 .unwrap();
+
+            // trail of the last 300 positions
+            trail.push([s.pos.x, s.pos.y]);
+            if trail.len() > 300 {
+                trail.remove(0);
+            }
+            rec.log(
+                "trail",
+                &rerun::LineStrips2D::new([trail.clone()]).with_colors([[120, 120, 120]]),
+            )
+            .unwrap();
+
+            //let corners_local = [
+            //    glam::vec2(-half_w, -half_h),
+            //    glam::vec2(half_w, -half_h),
+            //    glam::vec2(half_w, half_h),
+            //    glam::vec2(-half_w, half_h),
+            //    glam::vec2(-half_w, -half_h), // close the loop
+            //];
+            //let pos = glam::vec2(s.pos.x, s.pos.y);
+            //let rot = glam::Mat2::from_angle(s.theta);
+            //let corners_world: Vec<[f32; 2]> = corners_local
+            //    .iter()
+            //    .map(|&c| {
+            //        let p = pos + rot * c;
+            //        [p.x, p.y]
+            //    })
+            //    .collect();
+            //rec.set_time_sequence("step", step);
+            //rec.log(
+            //    "body",
+            //    &rerun::LineStrips2D::new([corners_world]).with_colors([[255, 180, 50]]),
+            //)
+            //.unwrap();
+            //rec.log("state/angle", &rerun::Scalars::new([s.theta as f64]))
+            //    .unwrap();
+            //rec.log("state/omega", &rerun::Scalars::new([s.omega as f64]))
+            //    .unwrap();
             //data_tx.send([s.pos.x as f64, s.pos.y as f64]).unwrap();
             //x_arr.push(s.pos.x);
             //v_arr.push(s.v);
@@ -151,6 +216,7 @@ fn main() {
             //    s.v.y = 0.;
             //}
 
+            step += 1;
             std::thread::sleep(delay);
         }
     });
@@ -163,71 +229,14 @@ fn main() {
                 EventSummary::Key(ev, key_type, 1) => {
                     sim.handle_key(&key_type);
                 }
-                //EventSummary::Key(_, key_type, 0) => {
-                //    println!("Key {:?} was released", key_type);
-                //}
-                //EventSummary::AbsoluteAxis(_, axis, value) => {
-                //    println!("The Axis {:?} was moved to {}", axis, value);
-                //}
-                _ => println!("got a different event!"),
+                EventSummary::Misc(e, _, _) => {
+                    println!("misc e: {:?}", e)
+                }
+                _ => println!("got a different event! {:?}", event),
             }
         }
+        std::thread::sleep(delay);
     }
-
-    //let cmd_tx2 = cmd_tx.clone();
-    //std::thread::spawn(move || {
-    //    let config = PidConfig {
-    //        kp: 1.,
-    //        ki: 0.,
-    //        kd: 0.4,
-    //        integral_limit: 0.2,
-    //        output_limit: 1.,
-    //    };
-
-    //    let mut pid_angle = Pid::new(config);
-
-    //    const MAX_GIMBAL: f32 = 0.21;
-    //    let mut target = 0.1f32;
-    //    let delay = Duration::from_millis(10);
-    //    loop {
-    //        let output = pid_angle.update(s.theta, target, DT);
-
-    //        let angle = output * MAX_GIMBAL;
-
-    //        cmd_tx2.send(Command::Bank(angle)).unwrap();
-    //        std::thread::sleep(delay);
-    //    }
-    //});
-
-    //let options = eframe::NativeOptions::default();
-    //eframe::run_native(
-    //    "Pos",
-    //    options,
-    //    Box::new(|_cc| {
-    //        Ok(Box::new(Sim {
-    //            points: vec![],
-    //            data_rx,
-    //            t: 0.,
-    //            cmd_tx,
-    //            inputs: Inputs {
-    //                thrust: 0.,
-    //                bank: 0.,
-    //            },
-    //        }))
-    //    }),
-    //)
-    //.unwrap();
-
-    //let mut cfg = LivePlotConfig::default();
-    //cfg.title = "Euler Sim".into();
-    //cfg.auto_fit.auto_fit_to_view = true;
-    //cfg.auto_fit.keep_max_fit = true;
-    //cfg.time_window_secs = 10_000.0;
-    //cfg.max_points = 10_000;
-    //run_liveplot(rx, cfg);
-
-    //simple_plot::plot!("Position", x_arr);
-    //simple_plot::plot!("Velocity", v_arr);
 }
 
 fn deriv(s: State) -> State {
@@ -405,4 +414,9 @@ impl eframe::App for Sim {
                 }
             });
     }
+}
+fn to_world(s: &State, c: glam::Vec2) -> [f32; 2] {
+    let rot = glam::Mat2::from_angle(-s.theta);
+    let p = s.pos + rot * c;
+    [p.x, -p.y]
 }
